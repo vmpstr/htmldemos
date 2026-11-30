@@ -907,6 +907,46 @@ function getAllFocusablesWithShadowRoots(shadowRoots, options = {}) {
 }
 ```
 
+## Discussions
+
+### Tabbing Out of the Document (Boundary Sentinels)
+
+With `nextFocusable()` and `previousFocusable()` returning `null` past the last
+or before the first focusable item, script cannot programmatically tab *out* of
+the document (for example, when a custom widget like a single-tab-stop toolbar
+at the end of a page intercepts `Tab` and wants focus to move into browser UI or
+back to an embedding frame).
+
+One approach is to include two opaque document-boundary sentinel `Focusable`
+values flanking the document's sequential focus order (before `null` at each
+end):
+
+```
+null <- before-document sentinel <-> first focusable <-> ... <-> last focusable <-> after-document sentinel -> null
+```
+
+* Stepping forward past the last focusable returns the **after-document
+  sentinel**; calling `nextFocusable()` on it returns `null` (and
+  `previousFocusable()` returns the last focusable).
+* Symmetrically, stepping backward before the first focusable returns the
+  **before-document sentinel**; calling `previousFocusable()` on it returns
+  `null` (and `nextFocusable()` returns the first focusable).
+* Calling `focus()` on a sentinel with delegated user activation (e.g.,
+  `afterSentinel.focus({ delegateUserActivation: "forward" })` or
+  `beforeSentinel.focus({ delegateUserActivation: "backward" })`) moves focus
+  out of the document—as if the user pressed `Tab` on the last focusable or
+  `Shift+Tab` on the first—into browser chrome or the parent frame, without
+  exposing anything outside the document.
+* Without user activation, calling `focus()` on a sentinel has no effect.
+
+Open details for this design:
+* **Representation**: How sentinels are distinguished on `Focusable` (e.g.,
+  `target: null`, `shadowHost: null`, `pseudoElement: null` alongside a boundary
+  indicator) so authors iterating focusables can recognize them easily.
+* **Interaction with options**: Whether sentinels are omitted when `stayWithin`
+  is set or `wrap: true`, and whether `nextFocusable()` / `previousFocusable()`
+  should include them by default or behind an option.
+
 ## Things Considered
 
 ### Cross-origin iframes (OOPIFs) and traversal
@@ -920,8 +960,10 @@ chrome). We left this out of the proposal for now:
   contains any sequentially focusable elements leaks cross-origin DOM/state
   information to the embedding document.
 * **Synchronous API shape**: Inspecting an out-of-process iframe cannot be done
-  synchronously, and targets outside the document (ancestor frames or browser
-  UI) have no `Focusable` representation in the caller's scope.
+  synchronously, and specific targets outside the document cannot be exposed as
+  `Focusable`s in the caller's scope (see
+  [Tabbing Out of the Document](#tabbing-out-of-the-document-boundary-sentinels)
+  for opaque boundary sentinels).
 
 ### Cross-origin `beforefocus` interception and per-frame opt-in
 
