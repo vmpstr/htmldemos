@@ -1,22 +1,32 @@
-# Focus Navigation and Focusable Interface Explainer
+# Focus Navigation, `Focusable`, and `beforefocus` Explainer
+
+**Authors:** [@vmpstr](https://github.com/vmpstr), [@mshoho](https://github.com/mshoho)
 
 ## Problem
 
-Web developers often need to inspect or programmatically manage focus order: for
-example, when building custom focus traps, roving tabindexes, or accessibility
-utilities. Currently, the platform provides no built-in way to query what
-item would receive focus next (as if the user pressed `Tab` or `Shift+Tab`),
-forcing authors to approximate browser focus-navigation heuristics in user
-space.
+Web developers often need to inspect, intercept, or programmatically manage
+focus order: for example, when building custom focus traps, roving tabindexes,
+custom composite widgets, or accessibility utilities. Currently, the platform
+provides no built-in way to query what item would receive focus next (as if the
+user pressed `Tab` or `Shift+Tab`), forcing authors to approximate browser
+focus-navigation heuristics in user space.
 
-Additionally, focus is not limited to regular DOM elements:
+Focus is also not limited to regular DOM elements:
 * Features like CSS carousels (`::scroll-marker`, `::scroll-button()`) introduce
   focusable pseudo-elements.
 * Focus may reside inside a shadow tree or opaque boundary where only the outer
   host element is accessible to the caller's scope.
 
-Script needs a unified representation of a focusable target to inspect active
-focus, traverse sequential focus order, and programmatically move focus.
+Finally, script has no way to intercept a focus change before it commits—such as
+when `Tab` enters a page or widget from browser UI or another frame (where
+`keydown` cannot fire in the receiving document), or when an embedded widget or
+third-party script steals focus via `autofocus` or `focus()`. Workarounds like
+sentinel elements or redirecting from `focus` handlers cause intermediate focus
+changes and noisy assistive-technology announcements.
+
+Script needs low-level primitives to represent a focusable target, traverse
+sequential focus order, move focus with delegated user activation, and intercept
+focus changes before they take effect.
 
 ## Use Cases
 
@@ -36,7 +46,9 @@ approach can miss several cases:
 Generally, maintaining a `querySelectorAll` driven implementation can fall
 behind as new features are implemented. With `nextFocusable()` and
 `previousFocusable()` (scoped via `{ stayWithin: container }`), a focus trap can
-query the browser's sequential focus order directly.
+query the browser's sequential focus order directly, and `beforefocus` lets it
+intercept focus attempts targeting elements outside the dialog before they
+commit.
 
 ### 2. Saving and Restoring Focus
 
@@ -63,7 +75,9 @@ to perform several operations on these pseudo-elements:
 Widgets such as toolbars, menus, and data grids often move focus to the next or
 previous focusable item in response to arrow keys or custom shortcuts.
 `nextFocusable()` and `previousFocusable()` let script use the browser's focus
-order without reimplementing `tabindex` or `reading-flow` logic.
+order without reimplementing `tabindex` or `reading-flow` logic, and
+`focus({ delegateUserActivation })` preserves user-activation and navigation
+reason semantics for the resulting focus change.
 
 ### 5. Skip Links and Section Jumps
 
@@ -71,11 +85,33 @@ Helpers that move focus to the first focusable control after a non-focusable
 heading can call `heading.nextFocusable()?.focus()` directly, without making the
 heading itself focusable or walking the DOM tree manually.
 
+### 6. Redirecting Incoming Focus
+
+Components such as navigation lists, toolbars, or composite search widgets often
+want incoming sequential focus to land on a preferred target (like the current
+item or an inner input) rather than the first or last tab stop. With
+`beforefocus`, script can cancel the default target and redirect focus directly—
+even when focus enters from browser UI or an iframe—without sentinel inputs or
+intermediate focus.
+
+### 7. Preventing Unsolicited Focus and Focus Theft
+
+Pages embedding third-party widgets or previews may need to suppress unsolicited
+`autofocus` or stop a script from repeatedly calling `focus()` while the user is
+editing another control. Listening for `beforefocus` lets the application cancel
+unwanted focus changes before `blur` or `focus` fire.
+
 ## Proposal
 
-We propose introducing a `Focusable` interface, adding `activeFocusable` to
-`DocumentOrShadowRoot`, and adding `nextFocusable()` and `previousFocusable()`
-to traverse focus order:
+We propose:
+* A `Focusable` interface, `DocumentOrShadowRoot.activeFocusable`, and
+  `nextFocusable()` / `previousFocusable()` (on `Document`, `Element`,
+  `CSSPseudoElement`, and `Focusable`) to inspect and traverse sequential focus
+  order.
+* A `delegateUserActivation` option on `FocusOptions` so programmatic `focus()`
+  calls can delegate user activation and carry the navigation reason.
+* A cancelable `beforefocus` event (`BeforeFocusEvent`) to intercept or redirect
+  focus changes before `blur` and `focus` fire.
 
 ```idl
 enum FocusNavigationMode {
@@ -86,6 +122,19 @@ enum FocusNavigationMode {
 dictionary FocusNavigationOptions {
   (Element or CSSPseudoElement)? stayWithin = null;
   FocusNavigationMode mode = "browser-default";
+  boolean wrap = false;
+};
+
+enum FocusReason {
+  "page",
+  "script",
+  "forward",
+  "backward",
+  "ui"
+};
+
+partial dictionary FocusOptions {
+  FocusReason delegateUserActivation;
 };
 
 [Exposed=Window]
@@ -117,6 +166,11 @@ partial interface mixin DocumentOrShadowRoot {
   readonly attribute Focusable? activeFocusable;
 };
 
+partial interface Document {
+  Focusable? nextFocusable(optional FocusNavigationOptions options = {});
+  Focusable? previousFocusable(optional FocusNavigationOptions options = {});
+};
+
 // Convenience enhancements to avoid requiring creating a new Focusable.
 partial interface Element {
   Focusable? nextFocusable(optional FocusNavigationOptions options = {});
@@ -128,11 +182,21 @@ partial interface CSSPseudoElement {
   Focusable? nextFocusable(optional FocusNavigationOptions options = {});
   Focusable? previousFocusable(optional FocusNavigationOptions options = {});
 };
+
+[Exposed=Window]
+interface BeforeFocusEvent : UIEvent {
+  constructor(DOMString type, optional BeforeFocusEventInit eventInitDict = {});
+  readonly attribute FocusReason reason;
+};
+
+dictionary BeforeFocusEventInit : UIEventInit {
+  FocusReason reason = "script";
+};
 ```
 
 ### Converting Between `Element`, `CSSPseudoElement`, and `Focusable`
 
-Both `Element` and `CSSPseudoElement` expose `nextFocusable()` and
+`Document`, `Element`, and `CSSPseudoElement` expose `nextFocusable()` and
 `previousFocusable()` directly, and `CSSPseudoElement` also exposes `focus()`
 for parity with `HTMLElement.focus()`.
 
@@ -150,8 +214,8 @@ In addition, `Focusable` provides `focus()`, `nextFocusable()`, and
   1. **From active focus**: `document.activeFocusable`.
   2. **By construction**: `new Focusable(element)` or
      `new Focusable(pseudoElement)`.
-  3. **By traversal**: calling `nextFocusable()` or `previousFocusable()` on any
-     `Element`, `CSSPseudoElement`, or `Focusable`.
+  3. **By traversal**: calling `nextFocusable()` or `previousFocusable()` on
+     `Document` or any `Element`, `CSSPseudoElement`, or `Focusable`.
 
 ### `document.activeFocusable`
 
@@ -174,7 +238,7 @@ focused item:
 ### Navigation Options (`FocusNavigationOptions`)
 
 Both `nextFocusable()` and `previousFocusable()` accept an optional
-`FocusNavigationOptions` dictionary with two options:
+`FocusNavigationOptions` dictionary with three options:
 
 * **`stayWithin` (`Element` or `CSSPseudoElement`, default `null`)**:
   Constrains focus navigation to the **inclusive** subtree rooted at
@@ -186,9 +250,9 @@ Both `nextFocusable()` and `previousFocusable()` accept an optional
     itself and any nested sub-pseudo-elements within it (for example,
     `::scroll-marker` items inside a `::scroll-marker-group`).
   * If advancing to the next or previous focusable item would fall outside of
-    `stayWithin`'s inclusive subtree (or if the receiver itself is outside that
-    subtree), the method returns `null` rather than leaving the subtree or
-    wrapping around.
+    `stayWithin`'s inclusive subtree (when `wrap` is `false`), or if the
+    starting position itself is outside that subtree, the method returns `null`
+    rather than leaving the subtree.
 
 Consider the following DOM:
 ```html
@@ -243,20 +307,67 @@ Starting from `user`:
   calling `nextFocusable({ mode: "web-default" })` on that result returns
   `<input#pass>`.
 
+* **`wrap` (`boolean`, default `false`)**: Controls boundary behavior when
+  stepping past the last or first focusable item in scope:
+  * When `false`, stepping past the boundary returns `null`.
+  * When `true`, `nextFocusable()` wraps around to the first focusable item and
+    `previousFocusable()` wraps around to the last focusable item within
+    `stayWithin` (or within the document if `stayWithin` is `null`). Still
+    returns `null` if no focusable item exists in scope or if the starting
+    position is outside `stayWithin`.
+
+In the `#dialog` example above, calling
+`dialog.previousFocusable({ stayWithin: dialog, wrap: true })` wraps to
+`#cancel`, and calling `cancel.nextFocusable({ stayWithin: dialog, wrap: true })`
+wraps to `#dialog`.
+
+### Delegating User Activation in `focus()`
+
+`FocusOptions` gains an optional `FocusReason delegateUserActivation` member
+(omitted by default), shared by `HTMLOrSVGElement.focus()`,
+`CSSPseudoElement.focus()`, and `Focusable.focus()`.
+
+When `delegateUserActivation` is set to a user-initiated `FocusReason`
+(`"forward"`, `"backward"`, or `"ui"`) by an eligible caller, the call delegates
+user activation to the focus operation and carries that `reason` into the
+resulting `beforefocus` event. This lets programmatic navigation (for example,
+`next.focus({ delegateUserActivation: "forward" })`) perform activation-gated
+focus moves—such as redirecting focus into the document when arriving from
+browser UI—while preserving the original navigation reason for downstream
+`beforefocus` listeners:
+
+* **Eligible callers**: Activation and reason are delegated when the calling
+  document has transient user activation (e.g., in a `keydown` handler) or is
+  synchronously handling a browser-generated navigational `beforefocus` event
+  (`reason` `"forward"` or `"backward"`, including when tabbing in from the URL
+  bar or from a parent frame into a child iframe).
+* **Scoped lifetime and fallback**: The navigational `beforefocus` permission
+  belongs only to synchronous handling of that event. Ordinary `blur`/`focus`
+  callbacks, nested DOM callbacks (such as custom-element reactions), and
+  continuations after `await` do not inherit it. Outside an eligible context—or
+  when `delegateUserActivation` is omitted or set to `"script"` or `"page"`—no
+  activation is delegated and `BeforeFocusEvent.reason` remains `"script"`.
+
 ### Focus Navigation Behavior and Caveats
 
 * **Sequential focus order**: `nextFocusable()` and `previousFocusable()` follow
   sequential focus navigation order (`Tab` / `Shift+Tab`, including `tabindex`
-  ordering and CSS `reading-flow`) starting from the receiver (`Element`,
-  `CSSPseudoElement`, or `Focusable`), even if the receiver is not currently
-  focused or is not focusable itself (such as `document.documentElement`).
-  Elements that do not participate in sequential focus navigation (such as those
-  with `tabindex="-1"`, `disabled`, `inert`, or `display: none`, as well as
-  elements elided by `mode: "browser-default"`) are skipped. This follows
+  ordering and CSS `reading-flow`) starting from the receiver (`Document`,
+  `Element`, `CSSPseudoElement`, or `Focusable`), even if the receiver is not
+  currently focused or is not focusable itself (such as
+  `document.documentElement`). When called on `Document`, traversal starts from
+  the currently focused item, or—if nothing is focused—from the browser's
+  retained [sequential focus navigation starting point][sfn-start] (e.g., after
+  blur, element removal, or clicking non-focusable text). Elements that do not
+  participate in sequential focus navigation (such as those with `tabindex="-1"`,
+  `disabled`, `inert`, or `display: none`, as well as elements elided by
+  `mode: "browser-default"`) are skipped. This follows
   [Sequential Focus Navigation][sfn] and [reading-flow][reading-flow].
 
 [sfn]:
 https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation
+[sfn-start]:
+https://html.spec.whatwg.org/multipage/interaction.html#sequential-focus-navigation-starting-point
 [reading-flow]: https://drafts.csswg.org/css-display-4/#reading-flow
 
 Consider the following DOM:
@@ -410,26 +521,87 @@ Focusable { shadowHost: null, target: <button#after>, pseudoElement: null }
 null
 ```
 
-* **Boundary return value**: When called on the last focusable item in the
-  document (or when advancing would fall outside the `stayWithin` subtree),
-  `nextFocusable()` returns `null`. Symmetrically, `previousFocusable()` returns
-  `null` when there is no prior focusable item within the document (or within
-  `stayWithin`).
+* **Boundary return value**: When `wrap` is `false` (default), `nextFocusable()`
+  returns `null` past the last focusable item in the document (or `stayWithin`
+  subtree), and `previousFocusable()` returns `null` before the first. When
+  `wrap` is `true`, traversal wraps to the opposite end of that scope.
 * **Snapshot of current page state**: Because moving focus (or running script in
   between steps) can mutate the DOM or trigger style changes (e.g.,
   `:focus-within` revealing new elements, or `focus` event listeners modifying
   attributes), the returned `Focusable` is only guaranteed to be valid **as of
   the current state of the page** when the function is called.
 
+### The `beforefocus` Event
+
+`beforefocus` (`BeforeFocusEvent`) fires when the browser *intends* to move
+focus, before the focus change commits:
+
+```
+beforefocus (target, cancelable) -> blur (previous) -> focus (target)
+```
+
+Unlike `focus`—which fires only after focus has already moved, cannot be
+canceled, and has already triggered component listeners, `:focus`/`:focus-within`
+changes, and assistive-technology announcements—`beforefocus` lets listeners
+inspect the request and call `preventDefault()` before any of those side effects
+occur. Because it intercepts focus intent directly, `preventDefault()` covers
+cases that `keydown` or `focus` handlers cannot cleanly stop or redirect:
+sequential entry from browser UI or another frame, `autofocus`, programmatic
+`focus()`, and pointer or assistive-technology focus requests.
+
+* **Event characteristics**: Browser-generated `beforefocus` events have
+  `bubbles: true`, `cancelable: true`, and `composed: true` (crossing shadow
+  boundaries with normal `Event.target` retargeting, and `pseudoTarget` when a
+  pseudo-element is targeted). Calling `preventDefault()` synchronously stops
+  the focus change so neither `blur` nor `focus` fires and focus stays
+  unchanged. Browsers guard against infinite redirection loops.
+* **User activation on entry**: Tabbing into a page from the URL bar (or other
+  browser UI), or from a parent frame into a child iframe, counts as user
+  activation for the receiving document during the resulting navigational
+  `beforefocus` event (`"forward"` or `"backward"`). A synchronous listener can
+  consume that activation—for instance, via
+  `focus({ delegateUserActivation: event.reason })`—to redirect focus to its
+  intended target.
+* **Registration**: Listeners are attached with
+  `addEventListener("beforefocus", ...)`. There is no `onbeforefocus` IDL
+  attribute or inline event handler content attribute.
+* **The `reason` property**: Indicates why focus is moving, per individual
+  request:
+
+  | Value | Triggered By |
+  | --- | --- |
+  | `"page"` | Browser-initiated focus (e.g., `autofocus`) |
+  | `"script"` | Programmatic `focus()` (without delegated user activation) |
+  | `"forward"` | Forward sequential navigation (`Tab`, or `focus({ delegateUserActivation: "forward" })`) |
+  | `"backward"` | Backward sequential navigation (`Shift+Tab`, or `focus({ delegateUserActivation: "backward" })`) |
+  | `"ui"` | Direct user interaction (click, tap, targeted AT selection, or `focus({ delegateUserActivation: "ui" })`) |
+
+### Accessibility and Privacy
+
+`BeforeFocusEvent.reason` describes the focus operation, never the input device
+or assistive technology (in keeping with the TAG principle against exposing AT
+use):
+
+* **Sequential AT navigation** maps to `"forward"` or `"backward"`.
+* **Targeted AT navigation** (e.g., selecting a control via a screen reader's
+  virtual cursor or element list) maps to `"ui"`; sequential-entry hooks should
+  not override an explicitly chosen destination.
+* **Virtual-cursor movement** alone does not move DOM focus and does not
+  dispatch `beforefocus`.
+
+Making AT-initiated DOM focus changes cancelable on the same basis as keyboard
+and pointer focus lets authors avoid sentinel-element hacks and redundant AT
+announcements. Authors remain responsible for preserving keyboard access and
+escape paths (No Keyboard Trap) and avoiding blanket cancellation by `reason`.
+
 ## Examples
 
-### Advancing focus from the currently focused item
+### Advancing focus from the current position
 
 ```js
-const next = document.activeFocusable?.nextFocusable();
-if (next) {
-  next.focus();
-}
+// Starts from active focus, or the browser's retained sequential starting point
+// if nothing is currently focused.
+document.nextFocusable()?.focus({ delegateUserActivation: "forward" });
 ```
 
 ### Focusing a specific pseudo-element directly
@@ -454,51 +626,143 @@ previouslyFocused?.focus();
 function handleTabInContainer(event, container) {
   if (event.key !== "Tab") return;
 
-  const options = { stayWithin: container };
-  const current = document.activeFocusable;
+  const options = { stayWithin: container, wrap: true };
+  const current = document.activeFocusable ?? container;
   const next = event.shiftKey
-    ? current?.previousFocusable(options)
-    : current?.nextFocusable(options);
+    ? current.previousFocusable(options)
+    : current.nextFocusable(options);
 
-  if (!next) {
+  if (next) {
     event.preventDefault();
-    const first = container.nextFocusable(options);
-    if (event.shiftKey) {
-      let item = first;
-      let last = null;
-      while (item) {
-        last = item;
-        item = item.nextFocusable(options);
-      }
-      last?.focus();
-    } else {
-      first?.focus();
-    }
+    next.focus({
+      delegateUserActivation: event.shiftKey ? "backward" : "forward"
+    });
   }
 }
 ```
 
+With `beforefocus`, a modal dialog can also intercept focus attempts targeting
+elements outside the dialog (including entry from browser UI) before they
+commit:
+
+```js
+document.addEventListener("beforefocus", (event) => {
+  if (!dialogIsOpen || dialog.contains(event.target)) return;
+
+  event.preventDefault();
+  const focusIsInside =
+    document.hasFocus() && dialog.contains(document.activeElement);
+  const isSequential =
+    event.reason === "forward" || event.reason === "backward";
+  if (focusIsInside && !isSequential) return;
+
+  const options = { stayWithin: dialog, wrap: true };
+  const start = focusIsInside ? document.activeFocusable : dialog;
+  const target = event.reason === "backward"
+    ? start?.previousFocusable(options)
+    : start?.nextFocusable(options);
+  target?.focus({
+    delegateUserActivation: isSequential ? event.reason : "forward"
+  });
+}, { capture: true });
+```
+
 ### Custom arrow-key navigation within a toolbar
 
-Using `stayWithin` together with `mode: "web-default"` ensures arrow keys stay
-within the toolbar and visit every focusable button or link even in browsers
-whose default `Tab` order elides links or buttons:
+Using `stayWithin` together with `mode: "web-default"` and `wrap: true` keeps
+arrow keys cycling within the toolbar and visits every focusable button or link
+even in browsers whose default `Tab` order elides links or buttons:
 
 ```js
 function handleToolbarArrowKey(event, toolbar) {
   if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
 
-  const options = { stayWithin: toolbar, mode: "web-default" };
+  const options = { stayWithin: toolbar, mode: "web-default", wrap: true };
+  const direction = event.key === "ArrowRight" ? "forward" : "backward";
   const current = document.activeFocusable;
-  const next = event.key === "ArrowRight"
+  const next = direction === "forward"
     ? current?.nextFocusable(options)
     : current?.previousFocusable(options);
 
   if (next) {
     event.preventDefault();
-    next.focus();
+    next.focus({ delegateUserActivation: direction });
   }
 }
+```
+
+To make backward `Shift+Tab` entry into the toolbar land on the first control
+instead of the last (including when entering from browser UI or an iframe):
+
+```js
+toolbar.addEventListener("beforefocus", (event) => {
+  if (
+    event.reason !== "backward" ||
+    (document.hasFocus() && toolbar.contains(document.activeElement))
+  ) {
+    return;
+  }
+  const first = toolbar.nextFocusable({ stayWithin: toolbar });
+  if (first) {
+    event.preventDefault();
+    first.focus({ delegateUserActivation: "forward" });
+  }
+});
+```
+
+### Directing incoming focus to a navigation list's current item
+
+Even when `Tab` enters from browser UI or another frame, `beforefocus` redirects
+entry directly to the active link without sentinel elements or intermediate
+focus:
+
+```js
+list.addEventListener("beforefocus", (event) => {
+  const currentLink = list.querySelector('a[aria-current="page"]');
+  if (
+    (event.reason === "forward" || event.reason === "backward") &&
+    (!document.hasFocus() || !list.contains(document.activeElement)) &&
+    currentLink &&
+    event.target !== currentLink
+  ) {
+    event.preventDefault();
+    currentLink.focus({ delegateUserActivation: event.reason });
+  }
+});
+```
+
+### Redirecting container focus to an inner control
+
+```js
+searchForm.addEventListener("beforefocus", (event) => {
+  if (event.target !== searchForm) return;
+  event.preventDefault();
+  searchInput.focus();
+});
+```
+
+### Preventing unsolicited autofocus and focus theft
+
+```js
+// Suppress autofocus inside a passive preview panel while allowing Tab/click:
+previewPanel.addEventListener("beforefocus", (event) => {
+  if (event.reason === "page") {
+    event.preventDefault();
+  }
+});
+
+// Block repeated script focus() calls from a third-party widget while the user
+// is editing an input:
+document.addEventListener("beforefocus", (event) => {
+  if (
+    thirdPartyWidget.contains(event.target) &&
+    event.reason === "script" &&
+    document.hasFocus() &&
+    document.activeElement === messageInput
+  ) {
+    event.preventDefault();
+  }
+}, { capture: true });
 ```
 
 ### Collecting all focusable items on the page
@@ -643,6 +907,38 @@ function getAllFocusablesWithShadowRoots(shadowRoots, options = {}) {
 }
 ```
 
+## Things Considered
+
+### Cross-origin iframes (OOPIFs) and traversal
+
+We considered allowing sequential focus traversal to inspect cross-origin
+iframes (for example, skipping empty iframes, entering an iframe at its first or
+last focusable control, or exiting an iframe to a parent document or browser
+chrome). We left this out of the proposal for now:
+
+* **Information leak**: Exposing whether an out-of-process cross-origin iframe
+  contains any sequentially focusable elements leaks cross-origin DOM/state
+  information to the embedding document.
+* **Synchronous API shape**: Inspecting an out-of-process iframe cannot be done
+  synchronously, and targets outside the document (ancestor frames or browser
+  UI) have no `Focusable` representation in the caller's scope.
+
+### Cross-origin `beforefocus` interception and per-frame opt-in
+
+An earlier design also allowed `beforefocus` to fire on ancestor `<iframe>`
+elements when a nested cross-origin iframe attempted to take focus (e.g., to
+block focus theft from uncontrolled third-party embeds), gated by a per-document
+opt-in (`<meta name="focus-navigation" content="beforefocus">`) so child
+processes would only coordinate with opted-in ancestors.
+
+Supporting cancelable cross-origin `beforefocus` requires asynchronous
+cross-process handoffs before focus commits—bringing `Promise`-based settlement,
+superseding rules for stale in-flight requests, and opt-in lifecycle management.
+Leaving cross-origin coordination out keeps `beforefocus` and `focus()`
+synchronous, avoids requiring a `<meta>` opt-in, and keeps the core surface
+minimal; cross-origin focus-theft mitigation could be revisited independently
+as a future extension.
+
 ## Alternatives Considered
 
 ### Returning the full list of focusable elements
@@ -679,3 +975,13 @@ an unexposed shadow tree while redacting each one to
 
 Treating the shadow tree (and its slotted light DOM) as a single entry by
 default avoids both issues.
+
+### Combined `document.advanceFocus()` method
+
+An earlier proposal combined traversal and focusing into a single
+`document.advanceFocus(options)` method returning a `Promise`. Splitting query
+(`nextFocusable()` / `previousFocusable()`) from focusing
+(`focus({ delegateUserActivation })`) lets authors inspect targets—including
+focusable pseudo-elements and shadow hosts—before deciding whether to move
+focus, and reuses the existing `focus()` methods across `Element`,
+`CSSPseudoElement`, and `Focusable`.
